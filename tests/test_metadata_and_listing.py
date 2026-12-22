@@ -72,6 +72,33 @@ class LegacyMetadataMigrationTests(TempMetadataTestCase):
 
 
 class RecentListTests(TempMetadataTestCase):
+    def test_recent_transfer_order_is_independent_of_capture_time(self):
+        with patch("app.transfer_log.time.time_ns", return_value=1700000000000000000):
+            for name, stamp in [("a.jpg", 1600000000), ("z.jpg", 1500000000)]:
+                transfer_log.record_transfer("downloads", self.make(name, stamp))
+        with patch.object(library, "checksums_for_paths", wraps=checksums.checksums_for_paths) as lookup:
+            files, total = library.list_files(self.files, "downloads", 1)
+            lookup.assert_called_once_with("downloads", ["z.jpg"])
+        self.assertEqual((total, files[0]["mtime"]), (2, 1500000000))
+        self.assertGreater(files[0]["received_at"], 1700000000)
+        original = files[0]["version"]
+        self.make("z.jpg", 1700000001)
+        self.assertNotEqual(library.list_files(self.files, "downloads", 1)[0][0]["version"], original)
+
+    def test_pruning_releases_lock_and_preserves_replacement(self):
+        import concurrent.futures
+        path = self.make("again.txt", 1600000000)
+        transfer_log.record_transfer("downloads", path)
+        exists = os.path.exists
+        def probe(name):
+            if name != path:
+                return exists(name)
+            pool.submit(transfer_log.record_transfer, "downloads", path).result(timeout=3)
+            return False
+        with concurrent.futures.ThreadPoolExecutor() as pool, patch("os.path.exists", side_effect=probe):
+            transfer_log.prune_missing()
+        self.assertTrue(transfer_log.owned_files("downloads", self.files))
+
     def test_limit_returns_newest_files_and_total(self):
         for i in range(30):
             self.make(f"IMG_{i:03d}.jpg", 1_700_000_000 + i)

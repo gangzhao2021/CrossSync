@@ -32,13 +32,23 @@ final class AutoBackupTests: XCTestCase {
         XCTAssertEqual(AutoBackupPlanner.pending(candidates, backedUp: ["done"], since: nil), ["a"])
     }
 
-    func testLedgerRemembersBackedUpAssetsAcrossLaunches() throws {
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathComponent("ledger.json")
-        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-
-        BackupLedger(fileURL: file).markBackedUp("photo-1")
-        XCTAssertEqual(BackupLedger(fileURL: file).snapshot, ["photo-1"])
+    func testLedgerIsIncrementalAndScopedToServerAcrossLaunches() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let a = String(repeating: "a", count: 32)
+        let b = String(repeating: "b", count: 32)
+        let ledger = BackupLedger(directory: directory)
+        try await ledger.markBackedUp("photo-1", on: a)
+        let file = directory.appendingPathComponent("backup-" + a + ".jsonl")
+        let original = try Data(contentsOf: file)
+        try await ledger.markBackedUp("photo-1", on: a)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        try await ledger.markBackedUp("photo-2", on: a)
+        XCTAssertTrue(try Data(contentsOf: file).starts(with: original))
+        let restarted = BackupLedger(directory: directory)
+        let saved = try await restarted.snapshot(for: a)
+        let other = try await restarted.snapshot(for: b)
+        XCTAssertEqual(saved, ["photo-1", "photo-2"])
+        XCTAssertTrue(other.isEmpty)
     }
 }

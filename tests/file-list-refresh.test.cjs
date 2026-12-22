@@ -57,3 +57,12 @@ test('an upload completed during a list request triggers a follow-up refresh', a
   assert.equal(requests, 2);
   assert.equal(h.state.downloads.files[0].path, 'new.jpg');
 });
+
+test('replacement at the same path invalidates verification', async () => {
+  let version = 0;
+  const h = harness(async () => ({ files: [{ path: 'photo.jpg', size: 4, mtime: 1, version: String(++version) }] }));
+  await h.refresh();
+  h.state.downloads.files[0].verifyStatusText = 'verified';
+  await h.refresh();
+  assert.equal(h.state.downloads.files[0].verifyStatusText, undefined);
+});

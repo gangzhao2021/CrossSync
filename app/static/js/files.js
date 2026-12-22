@@ -320,9 +320,11 @@ async function refreshArea(area) {
 async function loadArea(area) {
   const cfg = areaState[area];
   try {
+    const versionOf = file => file.version || JSON.stringify([file.size, file.mtime]);
     const statusByPath = new Map(cfg.files.map((file) => [
       file.path,
       {
+        version: versionOf(file),
         verifyStatusText: file.verifyStatusText,
         verifyStatusTone: file.verifyStatusTone,
       },
@@ -332,10 +334,10 @@ async function loadArea(area) {
     if (snapshot === cfg.serverSnapshot) return;
     cfg.serverSnapshot = snapshot;
     cfg.total = data.total ?? (data.files || []).length;
-    cfg.files = (data.files || []).sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
+    cfg.files = data.files || [];
     cfg.files.forEach((file) => {
       const status = statusByPath.get(file.path);
-      if (status?.verifyStatusText) {
+      if (status?.verifyStatusText && status.version === versionOf(file)) {
         file.verifyStatusText = status.verifyStatusText;
         file.verifyStatusTone = status.verifyStatusTone;
       }
@@ -728,7 +730,7 @@ function shareSeenMtime() {
 }
 
 function markShareSeen() {
-  const newest = Math.max(0, ...areaState.outbox.files.map((file) => Number(file.mtime) || 0));
+  const newest = Math.max(0, ...areaState.outbox.files.map((file) => Number(file.received_at ?? file.mtime) || 0));
   if (newest > shareSeenMtime()) storeSet(SHARE_SEEN_KEY, String(newest));
 }
 

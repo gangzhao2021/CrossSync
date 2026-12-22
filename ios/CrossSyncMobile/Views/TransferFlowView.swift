@@ -954,7 +954,7 @@ private struct BackupAlbumsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             if await AutoBackupService.requestAccess() {
-                albums = AutoBackupService.albums()
+                albums = await Task.detached { AutoBackupService.albums() }.value
             }
         }
     }

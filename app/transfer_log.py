@@ -6,6 +6,7 @@ the user later replaced or edited under the same name is left alone.
 Rows live in the SQLite metadata store (see metadb.py).
 """
 import os
+import time
 from typing import Callable, Iterable, List, Optional, Tuple
 
 from . import metadb
@@ -20,8 +21,9 @@ def record_transfer(area: str, full_path: str, sha256: Optional[str] = None) -> 
     stat = os.stat(full_path)
     with metadb.connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO transfers (key, area, path, size, mtime_ns, sha256) VALUES (?, ?, ?, ?, ?, ?)",
-            (_key(full_path), area, os.path.realpath(full_path), stat.st_size, stat.st_mtime_ns, sha256),
+            "INSERT OR REPLACE INTO transfers (key, area, path, size, mtime_ns, sha256, received_us) "
+            "VALUES (?, ?, ?, ?, ?, ?, max(?, coalesce((SELECT max(received_us) FROM transfers), 0)+1))",
+            (_key(full_path), area, os.path.realpath(full_path), stat.st_size, stat.st_mtime_ns, sha256, time.time_ns() // 1000),
         )
 
 
@@ -108,10 +110,29 @@ def forget_transfers(paths: Iterable[str]) -> None:
             conn.executemany("DELETE FROM transfers WHERE key = ?", keys)
 
 
-def prune_missing() -> None:
-    """Drop entries whose files no longer exist."""
+def arrival_times(area):
     with metadb.connect() as conn:
-        paths = conn.execute("SELECT key, path FROM transfers").fetchall()
-        gone = [(key,) for key, path in paths if not os.path.exists(path)]
+        return {key: (size, stamp, received / 1_000_000)
+                for key, size, stamp, received in conn.execute(
+                    "SELECT key, size, mtime_ns, received_us FROM transfers "
+                    "WHERE area = ? AND received_us IS NOT NULL", (area,))}
+
+
+def prune_missing() -> None:
+    """Keep filesystem probes outside the shared DB lock and recheck versions."""
+    cursor = ""
+    while True:
+        with metadb.connect() as conn:
+            rows = conn.execute(
+                "SELECT key,path,size,mtime_ns,received_us FROM transfers "
+                "WHERE key > ? ORDER BY key LIMIT 256", (cursor,)
+            ).fetchall()
+        if not rows:
+            return
+        cursor = rows[-1][0]
+        gone = [(key, size, stamp, received) for key, path, size, stamp, received in rows
+                if not os.path.exists(path)]
         if gone:
-            conn.executemany("DELETE FROM transfers WHERE key = ?", gone)
+            with metadb.connect() as conn:
+                conn.executemany("DELETE FROM transfers WHERE key=? AND size=? AND mtime_ns=? "
+                                 "AND received_us IS ?", gone)

@@ -48,6 +48,17 @@ def checksum_snapshot(area: Optional[str] = None) -> Dict[str, dict]:
     return {key: json.loads(record) for key, record in rows}
 
 
+def checksums_for_paths(area: str, paths: List[str]) -> Dict[str, dict]:
+    records = {}
+    for start in range(0, len(paths), 500):
+        keys = [_checksum_key(area, path) for path in paths[start:start + 500]]
+        placeholders = ",".join("?" for _ in keys)
+        with metadb.connect() as conn:
+            rows = conn.execute(f"SELECT key, record FROM checksums WHERE key IN ({placeholders})", keys).fetchall()
+        records.update((key, json.loads(record)) for key, record in rows)
+    return records
+
+
 def record_checksum(area: str, rel_path: str, full_path: str, sha256: str) -> dict:
     rel = normalize_rel_path(rel_path)
     stat = _file_stat(full_path)
@@ -109,7 +120,7 @@ def checksum_for_file(
 ) -> Optional[dict]:
     rel = normalize_rel_path(rel_path)
     stat = _file_stat(full_path)
-    record = (records if records is not None else checksum_snapshot()).get(_checksum_key(area, rel))
+    record = (records if records is not None else checksums_for_paths(area, [rel])).get(_checksum_key(area, rel))
     if isinstance(record, dict) and is_sha256(str(record.get("sha256", ""))):
         out = dict(record)
         out["source"] = out.get("source") or "manifest"

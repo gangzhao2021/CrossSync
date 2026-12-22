@@ -11,6 +11,7 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass, asdict
 from fastapi import HTTPException
 
+from .checksums import sha256_file
 from .config import area_dir, settings
 from .utils import safe_join
 
@@ -47,6 +48,7 @@ class UploadMeta:
     last_modified: Optional[int] = None
     # SHA-256 of the first and last 64 KB, to find this upload again by content.
     sample_signature: Optional[str] = None
+    generation: int = 0
 
     def destination_dir(self) -> str:
         return self.target_dir or area_dir(self.target)
@@ -70,13 +72,28 @@ class AssemblyResult:
     # True when the bytes matched a file CrossSync already saved, so no copy was made.
     duplicate: bool = False
 
+    mtime_ns: Optional[int] = None
+    file_id: Optional[int] = None
+    checksum: Optional[dict] = None
+
     def is_intact(self, expected_size: int) -> bool:
-        return os.path.isfile(self.path) and os.path.getsize(self.path) == expected_size
+        try:
+            stat = os.stat(self.path)
+            if stat.st_size != expected_size or not os.path.isfile(self.path):
+                return False
+            if self.mtime_ns is not None:
+                if (stat.st_mtime_ns, stat.st_ino) != (self.mtime_ns, self.file_id):
+                    return False
+            elif not self.sha256:
+                return False  # Legacy receipt without proof of the saved version.
+            return not self.sha256 or sha256_file(self.path) == self.sha256
+        except OSError:
+            return False
 
     @staticmethod
     def from_receipt(data: dict) -> "AssemblyResult":
         if "path" in data:
-            return AssemblyResult(path=data["path"], sha256=data.get("sha256"), duplicate=bool(data.get("duplicate")))
+            return AssemblyResult(**data)
         # Receipts written before this format stored "path|sha256:<hex>".
         path, _, sha = str(data["result"]).partition("|sha256:")
         return AssemblyResult(path=path, sha256=sha or None)
@@ -130,9 +147,18 @@ class UploadStore:
         self.session_dir(upload_id)  # Validate before using any session state.
         return self._locks[int(upload_id, 16) % len(self._locks)]
 
+    def check_generation(self, upload_id, generation):
+        if str(self.get_meta(upload_id).generation) != str(generation or 0):
+            raise HTTPException(status_code=409, detail="upload resumed by another selection")
+
     @session_locked
-    def begin_activity(self, upload_id: str) -> None:
-        self.get_meta(upload_id)
+    def cancel_generation(self, upload_id, generation):
+        self.check_generation(upload_id, generation)
+        self.remove_session(upload_id)
+
+    @session_locked
+    def begin_activity(self, upload_id: str, generation=None) -> None:
+        self.check_generation(upload_id, generation)
         with self._activity_lock:
             if upload_id in self._cancelled:
                 raise HTTPException(status_code=409, detail="upload cancelled")
@@ -247,6 +273,39 @@ class UploadStore:
                 raise
             self._forget(sid)
             return None
+
+    def resume_proof(self, meta, payload):
+        """Called under the session lock. Never share a live writer with a new selection."""
+        sid = meta.upload_id
+        with self._activity_lock:
+            if self._active.get(sid) or sid in self._cancelled:
+                return False
+        completed = self.completion(sid)
+        missing = set(self.missing_chunks(sid))
+        indices = [i for i in range(meta.total_chunks) if i not in missing]
+        if not indices:
+            return False  # No progress to recover. Do not share a pending writer.
+        proof = payload.get("proof")
+        if proof is None and payload.get("verify_resume"):
+            return {"verify": indices, "chunk_size": meta.chunk_size, "candidate": sid}
+        if payload.get("candidate") != sid or not isinstance(proof, dict):
+            return False
+        for i in indices:
+            offset = meta.chunk_size * i
+            length = min(meta.chunk_size, meta.size - offset)
+            if completed or settings.direct_upload_assembly:
+                path = completed.path if completed else self.payload_path(sid)
+                with open(path, "rb") as src:
+                    src.seek(offset)
+                    block = src.read(length)
+                if len(block) != length:
+                    return False
+                digest = hashlib.sha256(block).hexdigest()
+            else:
+                digest = sha256_file(self.chunk_path(sid, i))
+            if proof.get(str(i)) != digest:
+                return False
+        return True
 
     def reserved_bytes(self) -> int:
         total = 0
@@ -373,7 +432,7 @@ class UploadStore:
         return UploadMeta.from_file(mp)
 
     @session_locked
-    def assemble(self, upload_id: str, compute_sha256: bool = True, find_duplicate=None) -> "AssemblyResult":
+    def assemble(self, upload_id: str, compute_sha256: bool = True, find_duplicate=None, finalize=None) -> "AssemblyResult":
         """Move the received payload into place and write the receipt.
 
         find_duplicate(meta, payload_path) may return (existing_path, sha256)
@@ -405,7 +464,7 @@ class UploadStore:
             if match:
                 existing, sha = match
                 os.remove(payload)
-                return self._record_completion(upload_id, AssemblyResult(existing, sha, duplicate=True), chunk_paths)
+                return self._record_completion(upload_id, AssemblyResult(existing, sha, duplicate=True), chunk_paths, finalize)
 
         final_path = reserve_unique_path_nested(target_dir, meta.name)
         try:
@@ -416,11 +475,15 @@ class UploadStore:
                 final_path,
                 compute_sha256=compute_sha256,
             )
-            return self._record_completion(upload_id, AssemblyResult(path=final_path, sha256=sha), chunk_paths)
+            return self._record_completion(upload_id, AssemblyResult(path=final_path, sha256=sha), chunk_paths, finalize)
         finally:
             release_reserved_path(final_path)
 
-    def _record_completion(self, upload_id: str, result: "AssemblyResult", chunk_paths: List[str]) -> "AssemblyResult":
+    def _record_completion(self, upload_id: str, result: "AssemblyResult", chunk_paths: List[str], finalize) -> "AssemblyResult":
+        if finalize:
+            finalize(result)
+        stat = os.stat(result.path)
+        result.mtime_ns, result.file_id = stat.st_mtime_ns, stat.st_ino
         receipt = os.path.join(self.session_dir(upload_id), "completed.json")
         # The atomic rename keeps the receipt consistent. It is not fsynced:
         # losing it in a power cut only means the file is uploaded again.

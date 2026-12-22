@@ -27,45 +27,63 @@ struct AutoBackupSettings: Codable, Equatable {
     }
 }
 
-/// Which assets already reached the computer, by Photos local identifier.
-/// Stored as a JSON file so a large library does not bloat UserDefaults.
-final class BackupLedger: @unchecked Sendable {
+/// One append-only journal per installation. A legacy global ledger has no
+/// reliable destination, so leave it untouched and recheck against the server.
+actor BackupLedger {
     static let shared = BackupLedger()
 
-    private let fileURL: URL
-    private let lock = NSLock()
-    private var identifiers: Set<String>
+    private let directory: URL
+    private var cache: [String: Set<String>] = [:]
 
-    init(fileURL: URL? = nil) {
-        let url = fileURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    init(directory: URL? = nil) {
+        self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("CrossSync", isDirectory: true)
-            .appendingPathComponent("backed-up-assets.json")
-        self.fileURL = url
-        if
-            let data = try? Data(contentsOf: url),
-            let saved = try? JSONDecoder().decode([String].self, from: data)
-        {
-            identifiers = Set(saved)
-        } else {
-            identifiers = []
-        }
     }
 
-    var snapshot: Set<String> {
-        lock.lock()
-        defer { lock.unlock() }
-        return identifiers
+    private func journal(_ serverID: String) throws -> URL {
+        guard serverID.count == 32, serverID.allSatisfy({ $0.isHexDigit }) else {
+            throw CrossSyncAPIError.invalidResponse
+        }
+        return directory.appendingPathComponent("backup-\(serverID).jsonl")
     }
 
-    func markBackedUp(_ identifier: String) {
-        lock.lock()
-        identifiers.insert(identifier)
-        let saved = Array(identifiers)
-        lock.unlock()
-        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(saved) {
-            try? data.write(to: fileURL, options: .atomic)
+    func snapshot(for serverID: String) throws -> Set<String> {
+        if let known = cache[serverID] { return known }
+        let url = try journal(serverID)
+        var known = Set<String>()
+        if FileManager.default.fileExists(atPath: url.path) {
+            let decoder = JSONDecoder()
+            for line in try Data(contentsOf: url).split(separator: 10) {
+                if let identifier = try? decoder.decode(String.self, from: Data(line)) {
+                    known.insert(identifier)
+                }
+            }
         }
+        cache[serverID] = known
+        return known
+    }
+
+    func markBackedUp(_ identifier: String, on serverID: String) throws {
+        if try snapshot(for: serverID).contains(identifier) { return }
+        let url = try journal(serverID)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try Data().write(to: url, options: .atomic)
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        // Leading separator isolates an interrupted write from the next entry.
+        var record = Data([10])
+        record.append(try JSONEncoder().encode(identifier))
+        try handle.write(contentsOf: record)
+        try handle.synchronize()
+        cache[serverID, default: []].insert(identifier)
+    }
+
+    func pending(_ settings: AutoBackupSettings, on serverID: String) throws -> [PHAsset] {
+        let known = try snapshot(for: serverID)
+        return AutoBackupService.pendingAssets(settings: settings, backedUp: known)
     }
 }
 

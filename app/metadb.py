@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from typing import Dict
 
@@ -24,6 +25,7 @@ DB_FILE = "crosssync.db"
 LEGACY_CHECKSUMS = "checksums.json"
 LEGACY_TRANSFERS = "transfers.json"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS installation (id INTEGER PRIMARY KEY, server_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checksums (
     key TEXT PRIMARY KEY,
     record TEXT NOT NULL
@@ -68,6 +70,10 @@ def _open(path: str) -> sqlite3.Connection:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(transfers)")}
     if "sha256" not in columns:  # Databases created before duplicate detection.
         conn.execute("ALTER TABLE transfers ADD COLUMN sha256 TEXT")
+    if "received_us" not in columns:
+        conn.execute("ALTER TABLE transfers ADD COLUMN received_us INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS transfers_by_time ON transfers(received_us)")
+    conn.execute("INSERT OR IGNORE INTO installation VALUES (1, ?)", (uuid.uuid4().hex,))
     conn.execute("CREATE INDEX IF NOT EXISTS transfers_by_size ON transfers(area, size)")
     with conn:
         _import_legacy_json(conn, os.path.dirname(path))
@@ -87,6 +93,11 @@ def connect():
             conn = _connections[path] = _open(path)
         with conn:
             yield conn
+
+
+def server_id() -> str:
+    with connect() as conn:
+        return conn.execute("SELECT server_id FROM installation WHERE id=1").fetchone()[0]
 
 
 def close_all() -> None:

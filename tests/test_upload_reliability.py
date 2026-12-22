@@ -351,6 +351,61 @@ class UploadReliabilityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 await self.ask_duplicate(**bad)
 
+    async def test_equal_samples_need_matching_chunks_across_selections(self):
+        n = 256 * 1024
+        first = b"0" * 65536 + b"a" * (n - 65536)
+        changed = b"0" * 65536 + b"b" * (n - 65536)
+        sample = hashlib.sha256(b"0" * 131072).hexdigest()
+        args = dict(size=2*n, chunk_size=n, sample_signature=sample, verify_resume=True)
+        sid = (await self.initialize(**args))["upload_id"]
+        await transfers.upload_chunk(sid, 0, ChunkRequest(first))
+        for key in ("asset", "other-browser"):
+            probe = await self.initialize(**args, resume_key=key)
+            self.assertEqual(probe["verify"], [0])
+            self.assertEqual(probe["candidate"], sid)
+        resumed = await self.initialize(**args, candidate=sid, proof={"0": hashlib.sha256(first).hexdigest()})
+        self.assertEqual(resumed["missing"], [1])
+        with self.assertRaises(HTTPException) as stale:
+            await transfers.upload_chunk(sid, 1, ChunkRequest(b"0" * n))
+        self.assertEqual(stale.exception.status_code, 409)
+        fresh = await self.initialize(**args, candidate=sid, proof={"0": hashlib.sha256(changed).hexdigest()})
+        self.assertNotEqual(fresh["upload_id"], sid)
+        self.assertEqual(fresh["missing"], [0, 1])
+        self.assertEqual(self.store.missing_chunks(sid), [1])
+        current = ChunkRequest(b"0" * n)
+        current.query_params["generation"] = str(resumed["generation"])
+        await transfers.upload_chunk(sid, 1, current)
+        self.assertEqual(self.store.missing_chunks(sid), [])
+        finish = Request({"type": "http", "query_string": b"generation=1&checksum=1", "headers": []})
+        result = json.loads((await transfers.finish_upload(sid, finish)).body)
+        self.assertEqual(result["sha256"], hashlib.sha256(first + b"0"*n).hexdigest())
+
+    async def test_receipt_rejects_equal_size_edit_without_reclaiming_file(self):
+        sid = (await self.initialize(size=4, last_modified=1650000000000))["upload_id"]
+        await transfers.upload_chunk(sid, 0, ChunkRequest(b"abcd"))
+        saved = json.loads((await transfers.finish_upload(sid, finish_request())).body)["saved"]
+        with open(saved, "wb") as f:
+            f.write(b"edIt")
+        os.utime(saved, (1700000000, 1700000000))
+        with self.assertRaises(HTTPException) as caught:
+            await transfers.finish_upload(sid, finish_request())
+        self.assertEqual(caught.exception.status_code, 410)
+        self.assertFalse((await self.initialize(size=4))["resumed"])
+        self.assertEqual(os.stat(saved).st_mtime, 1700000000)
+        self.assertFalse(transfer_log.owned_files("downloads", self.destination))
+
+    async def test_adaptive_chunks_cover_desktop_limit_without_allocating_files(self):
+        chunk = 8 * 1024**2
+        with patch.object(transfers, "check_upload_capacity"), patch.object(self.store, "init_session"):
+            for size in (10000*chunk, 10001*chunk, 100*1024**3):
+                result = await self.initialize(size=size, chunk_size=chunk, adaptive_chunks=True)
+                self.assertLessEqual(result["total_chunks"], 10000)
+                self.assertEqual(result["chunk_size"], chunk if size == 10000*chunk else 2*chunk)
+        initial = await self.initialize()
+        resumed = await self.initialize(chunk_size=8, adaptive_chunks=True)
+        self.assertEqual(resumed["upload_id"], initial["upload_id"])
+        self.assertEqual(resumed["chunk_size"], 4)
+
     async def test_forgotten_upload_resumes_by_content_sample(self):
         sample = hashlib.sha256(b"head+tail").hexdigest()
         first = await self.initialize(resume_key="first-selection", sample_signature=sample)
@@ -478,15 +533,26 @@ class UploadReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({name: archive.read(name) for name in archive.namelist()}, payloads)
         self.assertEqual(os.listdir(self.temp), ["uploads"])
 
-    async def test_legacy_string_receipts_still_resume(self):
+    async def test_invalid_legacy_digest_cannot_restore_ownership(self):
         sid = (await self.initialize(size=4))["upload_id"]
         await transfers.upload_chunk(sid, 0, ChunkRequest(b"abcd"))
         saved = json.loads((await transfers.finish_upload(sid, finish_request())).body)["saved"]
         receipt = os.path.join(self.store.session_dir(sid), "completed.json")
         with open(receipt, "w", encoding="utf-8") as f:
             json.dump({"result": f"{saved}|sha256:{'ab' * 32}"}, f)
+        with self.assertRaises(HTTPException) as caught:
+            await transfers.finish_upload(sid, finish_request())
+        self.assertEqual(caught.exception.status_code, 410)
+
+    async def test_legacy_string_receipts_still_resume(self):
+        sid = (await self.initialize(size=4))["upload_id"]
+        await transfers.upload_chunk(sid, 0, ChunkRequest(b"abcd"))
+        saved = json.loads((await transfers.finish_upload(sid, finish_request())).body)["saved"]
+        receipt = os.path.join(self.store.session_dir(sid), "completed.json")
+        with open(receipt, "w", encoding="utf-8") as f:
+            json.dump({"result": f"{saved}|sha256:{hashlib.sha256(b'abcd').hexdigest()}"}, f)
         retried = json.loads((await transfers.finish_upload(sid, finish_request())).body)
-        self.assertEqual((retried["saved"], retried["sha256"]), (saved, "ab" * 32))
+        self.assertEqual((retried["saved"], retried["sha256"]), (saved, hashlib.sha256(b"abcd").hexdigest()))
 
 
 class SafeDeleteTests(unittest.IsolatedAsyncioTestCase):

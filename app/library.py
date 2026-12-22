@@ -1,5 +1,7 @@
 """File-area routes: list, verify, open, download (single file or streamed ZIP) and delete."""
 import asyncio
+import hashlib
+import heapq
 import os
 import time
 import zipfile
@@ -12,7 +14,7 @@ from send2trash import send2trash
 from . import events, transfer_log
 from .checksums import (
     checksum_for_file,
-    checksum_snapshot,
+    checksums_for_paths,
     delete_checksums,
     normalize_rel_path,
     verify_checksum,
@@ -32,53 +34,70 @@ ZIP_READ_SIZE = 1024 * 1024
 
 
 def iter_files_within(base_dir: str, area: Optional[str] = None):
-    records = checksum_snapshot(area) if area else None
-    for root, dirs, files in os.walk(base_dir):
-        dirs[:] = [d for d in dirs if d != ".crosssync" and not os.path.islink(os.path.join(root, d))]
-        for f in files:
-            full = os.path.join(root, f)
-            if os.path.islink(full):
-                continue
-            rel_norm = normalize_rel_path(os.path.relpath(full, base_dir))
-            if is_hidden_transfer_file(rel_norm):
-                continue
-            stat = os.stat(full)
-            item = {
-                "path": rel_norm,
-                "size": stat.st_size,
-                "mtime": int(stat.st_mtime),
-            }
-            if area:
-                checksum = checksum_for_file(area, rel_norm, full, records)
-                if checksum:
-                    item["sha256"] = checksum["sha256"]
-                    item["checksum_source"] = checksum.get("source")
-                    item["checksum_fresh"] = bool(checksum.get("matches_file_metadata", True))
-            yield item
+    arrivals = transfer_log.arrival_times(area) if area else {}
+    base = os.path.realpath(base_dir)
+    pending = [(base, "")]
+    while pending:
+        directory, prefix = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        rel = prefix + entry.name
+                        if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() != ".crosssync":
+                                pending.append((entry.path, rel + "/"))
+                            continue
+                        if not entry.is_file(follow_symlinks=False) or is_hidden_transfer_file(rel):
+                            continue
+                        stat = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue  # A file may disappear while a directory is being enumerated.
+                    item = {"path": rel, "size": stat.st_size, "mtime": int(stat.st_mtime)}
+                    if area:
+                        saved = arrivals.get(os.path.normcase(entry.path))
+                        item["received_at"] = (saved[2] if saved and saved[:2] == (stat.st_size, stat.st_mtime_ns)
+                                               else stat.st_mtime)
+                    yield item
+        except OSError:
+            if directory == base:
+                raise
+            continue
 
 
 def list_files(base_dir: str, area: str, limit: int = 0) -> Tuple[List[dict], int]:
-    """Newest files first, optionally only the newest `limit`, plus the total count.
+    total = 0
 
-    Checksum lookups run only for the files returned, so a large personal
-    folder costs one stat per file rather than a full metadata pass.
-    """
-    files = sorted(iter_files_within(base_dir), key=lambda item: (-item["mtime"], item["path"]))
-    total = len(files)
-    if limit > 0:
-        files = files[:limit]
-    records = checksum_snapshot(area)
+    def counted():
+        nonlocal total
+        for item in iter_files_within(base_dir, area):
+            total += 1
+            yield item
+
+    def order(item):
+        return -item["received_at"], item["path"]
+
+    files = heapq.nsmallest(limit, counted(), key=order) if limit > 0 else sorted(counted(), key=order)
+    records = checksums_for_paths(area, [item["path"] for item in files])
+    visible = []
     for item in files:
         full = os.path.join(base_dir, item["path"].replace("/", os.sep))
         try:
+            stat = os.stat(full)
+            identity = (base_dir, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            item["version"] = hashlib.sha256(repr(identity).encode()).hexdigest()[:24]
             checksum = checksum_for_file(area, item["path"], full, records)
         except OSError:
+            total -= 1
             continue
         if checksum:
             item["sha256"] = checksum["sha256"]
             item["checksum_source"] = checksum.get("source")
             item["checksum_fresh"] = bool(checksum.get("matches_file_metadata", True))
-    return files, total
+        visible.append(item)
+    return visible, total
 
 
 class _ChunkSink:

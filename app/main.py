@@ -27,7 +27,7 @@ from .config import ensure_dirs, load_env_overrides, set_display_name, set_downl
 load_env_overrides()
 ensure_dirs()
 
-from . import devices, events, library, pairing, texts, transfer_log, transfers  # noqa: E402  (need settings loaded first)
+from . import devices, events, library, metadb, pairing, texts, transfer_log, transfers  # noqa: E402  (need settings loaded first)
 from .common import is_host_request, run_io  # noqa: E402
 from .discovery import REFRESH_SECONDS, advertiser, certificate_covers  # noqa: E402
 from .utils import folder_picker_available, get_lan_ip, pick_folder  # noqa: E402
@@ -133,9 +133,9 @@ async def access_gate(request: Request, call_next):
         if query_token and request.method == "GET" and path == "/app":
             clean_query = urlencode([(key, value) for key, value in request.query_params.multi_items() if key != "k"])
             response = RedirectResponse(str(request.url.replace(query=clean_query)), status_code=303)
-        elif not settings.require_device_approval or path in WAITING_PATHS or devices.is_approved(device_id):
+        elif not settings.require_device_approval or path in WAITING_PATHS or await run_io(devices.is_approved, device_id):
             if settings.require_device_approval and path not in WAITING_PATHS:
-                devices.touch(device_id)
+                await run_io(devices.touch, device_id)
             response = await call_next(request)
         else:
             response = waiting_response(request, devices.request_access(
@@ -282,6 +282,7 @@ def downloads_free_bytes() -> Optional[int]:
 async def api_config(request: Request):
     host_request = is_host_request(request)
     return JSONResponse({
+        "server_id": await run_io(metadb.server_id),
         "downloads_dir": settings.downloads_dir,
         "downloads_free_bytes": downloads_free_bytes(),
         "outbox_dir": settings.outbox_dir,

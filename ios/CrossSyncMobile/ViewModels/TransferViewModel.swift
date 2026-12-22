@@ -101,25 +101,44 @@ final class TransferViewModel: ObservableObject {
         updateAutoBackup(settings)
     }
 
+    private var statusTask: Task<Void, Never>?
+
     func refreshBackupStatus() {
-        guard autoBackup.enabled, AutoBackupService.isAuthorized else {
-            backupPendingCount = nil
-            return
+        statusTask?.cancel()
+        backupPendingCount = nil
+        guard autoBackup.enabled, AutoBackupService.isAuthorized, let serverID = serverConfig?.serverID else { return }
+        let settings = autoBackup
+        statusTask = Task { [weak self] in
+            do {
+                let assets = try await BackupLedger.shared.pending(settings, on: serverID)
+                guard !Task.isCancelled, self?.serverConfig?.serverID == serverID else { return }
+                self?.backupPendingCount = assets.count
+            } catch {
+                if !Task.isCancelled { self?.connectionError = error.localizedDescription }
+            }
         }
-        backupPendingCount = AutoBackupService.pendingAssets(settings: autoBackup, backedUp: BackupLedger.shared.snapshot).count
     }
 
-    /// Back up new photos when the app opens; does nothing while another transfer runs.
     func startAutoBackupIfNeeded() {
-        // Checked and set synchronously: opening the app can ask twice in a row.
         guard autoBackup.enabled, isConnected, !phase.isBusy, !isBackingUp, AutoBackupService.isAuthorized else { return }
-        let assets = AutoBackupService.pendingAssets(settings: autoBackup, backedUp: BackupLedger.shared.snapshot)
-        backupPendingCount = assets.count
-        guard !assets.isEmpty else { return }
+        guard let serverID = serverConfig?.serverID else {
+            connectionError = "请更新电脑端 CrossSync 后再使用自动备份。"
+            return
+        }
+        statusTask?.cancel()
+        let settings = autoBackup
         isBackingUp = true
-        // Picking photos by hand cancels this task (see start(items:)).
         transferTask = Task { [weak self] in
-            await self?.runBackup(assets)
+            guard let self else { return }
+            defer { self.isBackingUp = false }
+            do {
+                let assets = try await BackupLedger.shared.pending(settings, on: serverID)
+                guard !Task.isCancelled, self.serverConfig?.serverID == serverID, self.autoBackup == settings else { return }
+                self.backupPendingCount = assets.count
+                if !assets.isEmpty { await self.runBackup(assets, serverID: serverID) }
+            } catch {
+                if !Task.isCancelled { self.connectionError = error.localizedDescription }
+            }
         }
     }
 
@@ -129,9 +148,8 @@ final class TransferViewModel: ObservableObject {
         refreshBackupStatus()
     }
 
-    private func runBackup(_ assets: [PHAsset]) async {
+    private func runBackup(_ assets: [PHAsset], serverID: String) async {
         guard let url = normalizedBaseURL else {
-            isBackingUp = false
             return
         }
         resetProgress()
@@ -147,7 +165,6 @@ final class TransferViewModel: ObservableObject {
         var failuresInARow = 0
         defer {
             uploadService = nil
-            isBackingUp = false
             updateIdleTimer()
             refreshBackupStatus()
         }
@@ -170,7 +187,7 @@ final class TransferViewModel: ObservableObject {
                         }
                     }
                 }
-                BackupLedger.shared.markBackedUp(asset.localIdentifier)
+                try await BackupLedger.shared.markBackedUp(asset.localIdentifier, on: serverID)
                 uploadedItems += 1
                 if asset.mediaType == .video { videos += 1 } else { photos += 1 }
                 failuresInARow = 0
@@ -220,11 +237,15 @@ final class TransferViewModel: ObservableObject {
             connectionError = "请输入电脑端显示的 12 位访问令牌。"
             return
         }
+        let token = accessToken
         do {
-            serverConfig = try await makeAPI(baseURL: url).fetchConfig()
+            let config = try await makeAPI(baseURL: url).fetchConfig()
+            guard normalizedBaseURL == url, accessToken == token else { return }
+            serverConfig = config
             connectionError = nil
             startAutoBackupIfNeeded()
         } catch {
+            guard normalizedBaseURL == url, accessToken == token else { return }
             serverConfig = nil
             connectionError = error.localizedDescription
         }
@@ -259,7 +280,6 @@ final class TransferViewModel: ObservableObject {
 
     func applicationBecameActive() {
         updateIdleTimer()
-        refreshBackupStatus()
         Task { await refreshConnection() }
     }
 
@@ -392,6 +412,8 @@ final class TransferViewModel: ObservableObject {
     }
 
     private func invalidateConnection() {
+        statusTask?.cancel()
+        backupPendingCount = nil
         serverConfig = nil
         connectionError = nil
     }

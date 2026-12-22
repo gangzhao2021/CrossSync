@@ -48,8 +48,8 @@ stream_reservations: Dict[str, tuple] = {}
 
 
 @asynccontextmanager
-async def upload_activity(upload_id):
-    entering = asyncio.create_task(asyncio.to_thread(upload_store.begin_activity, upload_id))
+async def upload_activity(upload_id, generation):
+    entering = asyncio.create_task(asyncio.to_thread(upload_store.begin_activity, upload_id, generation))
     try:
         await asyncio.shield(entering)
         yield
@@ -195,11 +195,6 @@ async def init_upload(payload: dict = Body(...)):
 
 
 def initialize_upload(payload):
-    with capacity_lock:
-        return _initialize_upload(payload)
-
-
-def _initialize_upload(payload):
     try:
         name = sanitize_rel_path(payload["name"])
         size = int(payload["size"])
@@ -226,30 +221,34 @@ def _initialize_upload(payload):
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=400, detail="invalid payload")
 
+    if payload.get("adaptive_chunks"):
+        minimum = (size + settings.max_chunks_per_file - 1) // settings.max_chunks_per_file
+        if minimum > chunk_size:
+            chunk_size = min(settings.max_chunk_size, 1 << (minimum - 1).bit_length())
     total_chunks = (size + chunk_size - 1) // chunk_size
     if total_chunks > settings.max_chunks_per_file:
         raise HTTPException(status_code=413, detail="too many chunks")
     fingerprint = file_fingerprint(name, size, last_modified, client_id, resume_key)
-    # Try find existing unfinished session
-    existing = upload_store.find_by_fingerprint(fingerprint, target=target)
-    if not existing and resume_key:
-        legacy_fingerprint = legacy_file_fingerprint(name, size, last_modified, client_id, resume_key)
-        existing = upload_store.find_by_fingerprint(legacy_fingerprint, target=target)
-        if existing:
-            existing.fingerprint = fingerprint
-            upload_store.update_meta(existing)
-    if not existing and sample:
-        # The phone forgot this upload (site data cleared, another browser), but
-        # the same content was half sent before: carry on from those chunks.
-        existing = upload_store.find_unfinished_by_sample(target, size, sample)
-        if existing:
-            existing.fingerprint = fingerprint
-            upload_store.update_meta(existing)
-    if existing:
-        resumed = resume_upload(existing.upload_id, chunk_size)
-        if resumed is not None:
-            return resumed
+    # Serialize lookup + allocation, but never hold the disk budget lock while
+    # checking the contents of a large upload.
+    with capacity_lock:
+        existing = upload_store.find_by_fingerprint(fingerprint, target=target)
+        if not existing and resume_key:
+            legacy = legacy_file_fingerprint(name, size, last_modified, client_id, resume_key)
+            existing = upload_store.find_by_fingerprint(legacy, target=target)
+        if not existing and sample:
+            existing = upload_store.find_unfinished_by_sample(target, size, sample)
+        if not existing:
+            return create_upload(name, size, chunk_size, target, fingerprint, total_chunks, last_modified, sample)
 
+    resumed = resume_upload(existing.upload_id, fingerprint, sample, payload)
+    if resumed is not None:
+        return resumed
+    with capacity_lock:
+        return create_upload(name, size, chunk_size, target, fingerprint, total_chunks, last_modified, sample)
+
+
+def create_upload(name, size, chunk_size, target, fingerprint, total_chunks, last_modified, sample):
     if len(upload_store.active_sessions()) >= settings.max_active_uploads:
         raise HTTPException(status_code=503, detail="too many active uploads")
     target_dir = area_dir(target)
@@ -279,7 +278,7 @@ def _initialize_upload(payload):
     })
 
 
-def resume_upload(upload_id, chunk_size):
+def resume_upload(upload_id, fingerprint, sample, payload):
     with upload_store.session_lock(upload_id):
         try:
             existing = upload_store.get_meta(upload_id)
@@ -287,20 +286,37 @@ def resume_upload(upload_id, chunk_size):
             if exc.status_code == 404:
                 return None
             raise
+        if existing.sample_signature != sample:
+            return None
+        # A head/tail sample covers all bytes only up to 128 KiB.
+        requires_proof = bool(sample and existing.size > 128 * 1024)
+        if requires_proof:
+            try:
+                match = upload_store.resume_proof(existing, payload)
+            except OSError:
+                return None
+            if isinstance(match, dict):
+                return JSONResponse(match)
+            if not match:
+                return None
         completed = upload_store.completion(upload_id)
         if completed and not completed.is_intact(existing.size):
             upload_store.remove_session(upload_id)
             return None
-        can_resume = bool(completed) or existing.chunk_size == chunk_size
-        if settings.direct_upload_assembly and not completed:
-            can_resume = can_resume and os.path.isfile(upload_store.payload_path(upload_id))
-        if not can_resume:
+        if settings.direct_upload_assembly and not completed and not os.path.isfile(upload_store.payload_path(upload_id)):
             upload_store.remove_session(upload_id)
             return None
+        if requires_proof or existing.fingerprint != fingerprint:
+            # Late chunks from the previous selection must not enter the new one.
+            if requires_proof:
+                existing.generation += 1
+            existing.fingerprint = fingerprint
+            upload_store.update_meta(existing)
         upload_store.touch(upload_id)
         return JSONResponse({
             "resumed": True,
             "upload_id": upload_id,
+            "generation": existing.generation,
             "chunk_size": existing.chunk_size,
             "total_chunks": existing.total_chunks,
             "missing": upload_store.missing_chunks(upload_id),
@@ -309,7 +325,7 @@ def resume_upload(upload_id, chunk_size):
 
 async def upload_chunk(upload_id: str, chunk_index: int, request: Request):
     async with upload_slots:
-        async with upload_activity(upload_id):
+        async with upload_activity(upload_id, request.query_params.get("generation")):
             return await _upload_chunk(upload_id, chunk_index, request)
 
 
@@ -400,14 +416,13 @@ async def upload_status(upload_id: str):
 
 
 @router.delete("/api/upload/{upload_id}")
-async def cancel_upload(upload_id: str):
+async def cancel_upload(upload_id: str, generation: Optional[int] = None):
     try:
-        await run_io(upload_store.get_meta, upload_id)
+        await run_io(upload_store.cancel_generation, upload_id, generation)
     except HTTPException as exc:
         if exc.status_code == 404:
             return JSONResponse({"ok": True, "removed": False})
         raise
-    await run_io(upload_store.remove_session, upload_id)
     return JSONResponse({"ok": True, "removed": True})
 
 
@@ -541,7 +556,7 @@ async def _upload_stream(request: Request, reservation_id: str):
 @router.post("/api/finish-upload/{upload_id}")
 async def finish_upload(upload_id: str, request: Request):
     async with upload_slots:
-        async with upload_activity(upload_id):
+        async with upload_activity(upload_id, request.query_params.get("generation")):
             return await _finish_upload(upload_id, request)
 
 
@@ -556,23 +571,27 @@ async def finish_result(upload_id: str, request: Request) -> dict:
     if settings.skip_duplicates:
         def find_duplicate(upload_meta, payload):
             return transfer_log.find_duplicate(upload_meta.target, upload_meta.destination_dir(), upload_meta.size, payload)
+
+    def finalize(saved):
+        # This runs once under the session lock, before the receipt becomes visible.
+        if not saved.duplicate:
+            apply_original_time(saved.path, meta.last_modified)
+        rel = area_rel_path(saved.path, meta.destination_dir())
+        saved.checksum = record_saved_file(meta.target, rel, saved.path, saved.sha256, not saved.duplicate)
+        if saved.sha256 and settings.write_sha256_sidecar:
+            try:
+                with open(saved.path + ".sha256", "w", encoding="utf-8") as f:
+                    f.write(f"{saved.sha256}  {os.path.basename(saved.path)}\n")
+            except OSError:
+                pass
+
     result: AssemblyResult = await run_io(
-        upload_store.assemble, upload_id, compute_sha256=compute_checksum, find_duplicate=find_duplicate,
+        upload_store.assemble, upload_id, compute_sha256=compute_checksum,
+        find_duplicate=find_duplicate, finalize=finalize,
     )
     rel_path = area_rel_path(result.path, meta.destination_dir())
-    if not result.duplicate:
-        # Before recording: the transfer log remembers the file's modified time.
-        await run_io(apply_original_time, result.path, meta.last_modified)
-    checksum_info = await run_io(
-        record_saved_file, meta.target, rel_path, result.path, result.sha256, not result.duplicate,
-    )
+    checksum_info = result.checksum
     open_folder_if_requested(request, result.path)
-    if result.sha256 and settings.write_sha256_sidecar:
-        try:
-            with open(result.path + ".sha256", "w", encoding="utf-8") as f:
-                f.write(f"{result.sha256}  {os.path.basename(result.path)}\n")
-        except OSError:
-            pass
     # Retried finishes repeat the event; pages ignore upload ids they have seen.
     events.publish(
         "received", area=meta.target, path=rel_path, size=meta.size,

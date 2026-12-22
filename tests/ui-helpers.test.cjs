@@ -114,3 +114,7 @@ test('hashing in uneven slices gives the same result as all at once', () => {
   }
   assert.equal(hash.hex(), crypto.createHash('sha256').update(data).digest('hex'));
 });
+
+test('a newly received older photo is unread', () => {
+  assert.equal(countUnseen([{ mtime: 10, received_at: 200.01 }], 200), 1);
+});

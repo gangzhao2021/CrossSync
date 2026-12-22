@@ -10,7 +10,7 @@ const DATE_SUBDIR_KEY = 'crosssync_date_subdir';
 const VERIFY_KEY = 'crosssync_verify_chunks';
 const CLIENT_ID_KEY = 'crosssync_client_id';
 const PENDING_UPLOADS_KEY = 'crosssync_pending_uploads_v1';
-const SHARE_SEEN_KEY = 'crosssync_share_seen_mtime';
+const SHARE_SEEN_KEY = 'crosssync_share_seen_arrival';
 const NOTIFY_KEY = 'crosssync_notify_arrivals';
 const BASE_TITLE = 'CrossSync · 本地传输';
 const PENDING_UPLOAD_TTL_MS = 48 * 60 * 60 * 1000;
@@ -18,7 +18,7 @@ const MOBILE_CHUNK_SIZE = 16 * 1024 * 1024;
 const MOBILE_MAX_CONCURRENCY = 4;
 const DESKTOP_MAX_CONCURRENCY = 4;
 const CHUNK_TIMEOUT_MS = 180000;
-const MAX_CHUNK_ATTEMPTS = 60;
+const MAX_CHUNK_ATTEMPTS = 6;
 const WAKE_KEEPALIVE_INTERVAL_MS = 15000;
 const WAKE_REQUEST_TIMEOUT_MS = 2500;
 
@@ -498,7 +498,7 @@ function formatFileTime(seconds, now = new Date()) {
 
 // Files in the iPhone share box that arrived after the phone last looked.
 function countUnseen(files, seenMtime) {
-  return (files || []).filter((file) => Number(file.mtime) > seenMtime).length;
+  return (files || []).filter((file) => Number(file.received_at ?? file.mtime) > seenMtime).length;
 }
 
 // Tab title: progress while this page transfers, otherwise unread arrivals.
@@ -636,7 +636,7 @@ async function fetchJson(url, options) {
       const body = await res.json();
       detail = body.detail || '';
     } catch (_) {}
-    throw new Error(detail || `${res.status} ${res.statusText}`);
+    throw Object.assign(new Error(detail || `${res.status} ${res.statusText}`), { status: res.status });
   }
   return res.json();
 }
@@ -711,12 +711,11 @@ function uploadConcurrency(missingCount) {
 // One shared pool avoids hundreds of simultaneous requests when a user picks a
 // large photo batch, while still keeping all four LAN lanes busy.
 const uploadLanePool = new UploadLanePool(Math.min(MAX_CONCURRENCY || 1, MOBILE_MAX_CONCURRENCY));
-// Preparing a file (sampling it and registering the upload) is limited too, so
-// a 500-photo selection does not fire 500 init requests at once.
+// Bound sessions for their entire lifetime, including the wait for an upload lane.
 const preparePool = new UploadLanePool(6);
 
 function shouldVerifyUploadChunks() {
-  return storeGet(VERIFY_KEY) === '1' && !isAppleMobile();
+  return storeGet(VERIFY_KEY) === '1';
 }
 
 function shouldUseStreamUpload(file) {

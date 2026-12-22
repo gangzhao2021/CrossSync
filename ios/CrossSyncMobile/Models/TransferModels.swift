@@ -40,6 +40,7 @@ struct TransferSummary: Equatable {
 }
 
 struct ServerConfig: Decodable, Equatable, Sendable {
+    let serverID: String?
     let downloadsDirectory: String
     let downloadsFreeBytes: Int64?
     let computerName: String
@@ -48,6 +49,7 @@ struct ServerConfig: Decodable, Equatable, Sendable {
     let maxConcurrency: Int
 
     enum CodingKeys: String, CodingKey {
+        case serverID = "server_id"
         case downloadsDirectory = "downloads_dir"
         case downloadsFreeBytes = "downloads_free_bytes"
         case computerName = "computer_name"

@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.common import is_host_address
+from app import metadb
 from app.config import load_env_overrides, settings
 from app.main import api_config, api_pick_downloads_dir, api_set_display_name
 
@@ -85,6 +86,7 @@ class DisplayNameTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
+        self.addCleanup(metadb.close_all)
         for key, value in {"metadata_dir": folder.name, "display_name": None}.items():
             patcher = patch.object(settings, key, value)
             patcher.start()
@@ -93,6 +95,14 @@ class DisplayNameTests(unittest.TestCase):
 
     def config(self):
         return json.loads(asyncio.run(api_config(make_request())).body)
+
+    def test_server_identity_survives_restart_and_rename(self):
+        original = self.config()["server_id"]
+        metadb.close_all()
+        settings.display_name = "other"
+        self.assertEqual(self.config()["server_id"], original)
+        with patch.object(settings, "metadata_dir", os.path.join(settings.metadata_dir, "other")):
+            self.assertNotEqual(self.config()["server_id"], original)
 
     def test_hostname_is_used_until_a_name_is_set(self):
         payload = self.config()

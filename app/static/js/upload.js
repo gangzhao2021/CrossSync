@@ -372,9 +372,9 @@ function renderTask(task, ui) {
   updateSummary();
 }
 
-function cancelServerUpload(uploadId) {
+function cancelServerUpload(uploadId, generation) {
   if (!uploadId) return Promise.resolve();
-  return fetch(`/api/upload/${encodeURIComponent(uploadId)}`, {
+  return fetch(`/api/upload/${encodeURIComponent(uploadId)}?generation=${generation || 0}`, {
     method: 'DELETE',
     keepalive: true,
   }).catch(() => {});
@@ -383,10 +383,10 @@ function cancelServerUpload(uploadId) {
 async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, controllers, render, query = '' }) {
   for (let attempt = 0; attempt < MAX_CHUNK_ATTEMPTS; attempt += 1) {
     while (task.state === 'paused') await delay(150);
-    if (task.state === 'cancelled') throw new Error('cancelled');
+    if (task.fatal || task.state === 'cancelled') throw new Error('cancelled');
 
     const releaseLane = await uploadLanePool.acquire();
-    if (task.state === 'cancelled') {
+    if (task.fatal || task.state === 'cancelled') {
       releaseLane();
       throw new Error('cancelled');
     }
@@ -410,10 +410,9 @@ async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, contro
       render?.();
       let body = chunk;
       const headers = {};
-      if (verify && window.crypto?.subtle) {
+      if (verify) {
         const buf = await chunk.arrayBuffer();
-        const digest = await crypto.subtle.digest('SHA-256', buf);
-        headers['x-sha256'] = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+        headers['x-sha256'] = await digestHex(buf);
         body = buf;
       }
 
@@ -429,7 +428,7 @@ async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, contro
           const data = await res.json();
           detail = data.detail || '';
         } catch (_) {}
-        throw new Error(detail || `${res.status} ${res.statusText}`);
+        throw Object.assign(new Error(detail || `${res.status} ${res.statusText}`), { status: res.status });
       }
       task.retrying = 0;
       task.waiting = false;
@@ -443,6 +442,8 @@ async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, contro
         await delay(150);
         continue;
       }
+      if (err.status && ![408, 429, 499, 500, 502, 503, 504].includes(err.status)) throw err;
+      if (task.fatal) throw err;
       if (isNetworkError(err)) {
         // The computer is unreachable: wait for it instead of using up retries.
         reportNetworkFailure();
@@ -451,7 +452,7 @@ async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, contro
         task.lastError = '与电脑的连接已断开，恢复后自动继续';
         render?.();
         releaseLane();
-        await waitForConnection(() => ['cancelled', 'paused'].includes(task.state));
+        await waitForConnection(() => task.fatal || ['cancelled', 'paused'].includes(task.state));
         attempt -= 1;
         continue;
       }
@@ -459,7 +460,7 @@ async function uploadChunkWithRetry({ uploadId, idx, chunk, verify, task, contro
       task.retrying = attempt + 1;
       task.lastError = err?.name === 'AbortError' ? '当前分片超时，正在重试' : `${describeError(err)}，正在重试`;
       render?.();
-      if (attempt === MAX_CHUNK_ATTEMPTS - 1) throw new Error(task.lastError);
+      if (attempt === MAX_CHUNK_ATTEMPTS - 1) throw err;
       await delay(Math.min(5000, 300 * 2 ** attempt));
     } finally {
       window.clearTimeout(timeoutId);
@@ -542,7 +543,36 @@ async function findExistingCopy(file, target, task, render) {
   }
 }
 
-async function startUpload(file, target, batchId = 0) {
+async function initializeFile(file, payload, task) {
+  const request = async () => {
+    for (let retry = 0; ; retry++) {
+      while (task.state === 'paused') await delay(150);
+      if (task.state === 'cancelled') throw new Error('cancelled');
+      try {
+        return await fetchJson('/api/init-upload', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch (err) {
+        if (err.status !== 503 || retry >= 4) throw err;
+        await delay(500 * 2 ** retry);
+      }
+    }
+  };
+  const init = await request();
+  if (!init.verify) return init;
+  payload.candidate = init.candidate;
+  payload.proof = {};
+  for (const index of init.verify) {
+    while (task.state === 'paused') await delay(150);
+    if (task.state === 'cancelled') throw new Error('cancelled');
+    const start = index * init.chunk_size;
+    payload.proof[index] = await digestHex(await file.slice(start, start + init.chunk_size).arrayBuffer());
+  }
+  return request();
+}
+
+async function startUpload(file, target, batchId = 0, recovered = false) {
   const relName = buildRelName(file);
   let pendingUpload = null;
   let pendingUploadId = null;
@@ -582,19 +612,19 @@ async function startUpload(file, target, batchId = 0) {
       if (['completed', 'cancelled'].includes(this.state)) return;
       this.state = 'cancelled';
       controllers.forEach((controller) => controller.abort());
-      void cancelServerUpload(uploadId);
+      void cancelServerUpload(uploadId, task.generation);
       forgetPendingUpload(pendingUploadId);
       renderTask(this, ui);
       wakeKeeper.releaseIfIdle();
     },
-    retry() {
+    retry(recovering = false) {
       if (this.state !== 'failed') return;
       const index = tasks.indexOf(this);
       if (index >= 0) tasks.splice(index, 1);
       ui.item.remove();
       releasePendingUpload(pendingUploadId);
       updateSummary();
-      return startUpload(file, target, batchId);
+      return startUpload(file, target, batchId, recovering);
     },
   };
 
@@ -655,31 +685,23 @@ async function startUpload(file, target, batchId = 0) {
         renderTask(task, ui);
       }
     }
-    const initRes = await fetchJson('/api/init-upload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: relName,
-        size: file.size,
-        chunk_size: uploadChunkSize(),
-        last_modified: file.lastModified,
-        client_id: browserClientId(),
-        resume_key: pendingUpload.resumeKey,
-        sample_signature: pendingUpload.assetSignature || '',
-        target,
-      }),
-    });
+    const initRes = await initializeFile(file, {
+      name: relName, size: file.size, chunk_size: uploadChunkSize(), adaptive_chunks: true,
+      last_modified: file.lastModified, client_id: browserClientId(),
+      resume_key: pendingUpload.resumeKey, sample_signature: pendingUpload.assetSignature || '',
+      verify_resume: true, target,
+    }, task);
 
     uploadId = initRes.upload_id;
+    task.generation = initRes.generation || 0;
     ownUploadIds.add(String(uploadId).toLowerCase());
-    releasePrepare();
     if (task.state === 'cancelled') {
-      void cancelServerUpload(uploadId);
+      void cancelServerUpload(uploadId, task.generation);
       return task;
     }
     while (task.state === 'paused') await delay(150);
     if (task.state === 'cancelled') {
-      void cancelServerUpload(uploadId);
+      void cancelServerUpload(uploadId, task.generation);
       return task;
     }
 
@@ -693,8 +715,8 @@ async function startUpload(file, target, batchId = 0) {
     renderTask(task, ui);
 
     const open = storeGet(OPEN_KEY) === '1';
-    const checksum = storeGet(VERIFY_KEY) === '1' && !isAppleMobile();
-    const finishQuery = `open=${open ? 1 : 0}&checksum=${checksum ? 1 : 0}`;
+    const checksum = shouldVerifyUploadChunks();
+    const finishQuery = `generation=${task.generation}&open=${open ? 1 : 0}&checksum=${checksum ? 1 : 0}`;
     // Most photos are a single chunk: ask the server to finish in the same request.
     const finishInline = totalChunks === 1;
     let finishRes = null;
@@ -721,18 +743,19 @@ async function startUpload(file, target, batchId = 0) {
             uploadId,
             idx,
             chunk,
-            verify: shouldVerifyUploadChunks(),
+            verify: checksum,
             task,
             controllers,
             render: () => renderTask(task, ui),
-            query: finishInline ? `?finish=1&${finishQuery}` : '',
+            query: finishInline ? `?finish=1&${finishQuery}` : `?generation=${task.generation}`,
           });
           if (chunkRes?.finished) finishRes = chunkRes.finished;
           task.uploaded += end - start;
           renderTask(task, ui);
         } catch (err) {
           if (task.state === 'cancelled') return;
-          fatalError = err;
+          fatalError ||= err;
+          task.fatal = true;
           controllers.forEach((controller) => controller.abort());
           return;
         }
@@ -762,6 +785,10 @@ async function startUpload(file, target, batchId = 0) {
   } catch (err) {
     if (task.state !== 'cancelled') {
       task.state = 'failed';
+      if (uploadId && !recovered && [404, 410].includes(err.status)) {
+        releasePrepare();
+        return task.retry(true);
+      }
       task.networkFailed = isNetworkError(err);
       if (task.networkFailed) reportNetworkFailure();
       task.lastError = task.networkFailed
