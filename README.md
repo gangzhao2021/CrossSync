@@ -1,5 +1,100 @@
 # CrossSync
 
+English · [简体中文](#中文指南) · [Windows releases](https://github.com/gangzhao2021/CrossSync/releases) · [iOS build guide (中文)](ios/README.md)
+
+**Transfer files between your iPhone and computer over your local network.** Scan a QR code in Safari to send photos and videos straight to a folder on Windows, macOS, or Linux. Send files back to your phone from the same dashboard. No cloud relay or iPhone app is required.
+
+## Quick start
+
+Connect both devices to the same trusted network. A computer connected by Ethernet works too, as long as your iPhone can reach it over Wi-Fi.
+
+### 1. Start CrossSync on your computer
+
+**Windows app** — Download `CrossSync-windows.zip` from [Releases](https://github.com/gangzhao2021/CrossSync/releases), extract the entire archive, and open `CrossSync.exe`. The app runs in the system tray and opens the pairing page on first launch. If Windows asks for network access, allow it on private networks only.
+
+**From source** — Use Python 3.12 (the version used in CI). Clone the repository and enter its directory.
+
+```sh
+git clone https://github.com/gangzhao2021/CrossSync.git
+cd CrossSync
+```
+
+| Platform | Start with HTTPS | Change the port |
+| --- | --- | --- |
+| Windows PowerShell | `.\run.ps1` | `.\run.ps1 -Port 8010` |
+| macOS or Linux | `bash run.sh --https` | `bash run.sh --https --port 8010` |
+
+The scripts create a virtual environment and install dependencies. Open `https://localhost:8008` on the **computer** if the dashboard does not open automatically. On Windows, use `.\run.ps1 -Desktop` to run in the system tray.
+
+### 2. Pair your iPhone
+
+1. Scan the QR code on the computer with your iPhone and open the link in Safari. The code includes a persistent access token. Keep it private.
+2. For first-time HTTPS setup, download `/ca.crt` from your own CrossSync server, install the profile, then enable **CrossSync Local CA** under **Settings → General → About → Certificate Trust Settings**. Only trust a certificate you generated on a computer you control. Reopen the pairing link.
+3. Approve the new device on your computer by clicking **Allow (允许)**. You can revoke access later under **Settings → Allowed devices (设置 → 允许连接的设备)**.
+
+### 3. Send a file
+
+| Direction | What to do |
+| --- | --- |
+| iPhone → computer | Choose a photo in Safari. When the transfer finishes, check **Recent transfers (最近传输)** on the computer. The default destination is `data/downloads`. |
+| Computer → iPhone | Click **Send to iPhone (发送到 iPhone)** on the computer. On the phone, open **Receive from computer (从电脑接收)**. Tap a filename to download it or **Save to Photos (存到相册)** for photos and videos over HTTPS. |
+
+To change where new uploads land, click **Change save location (更改保存位置…)** on the computer. Transfers already in progress keep their original destination.
+
+## Moving a large photo library
+
+- **Resume interrupted uploads.** Reopen CrossSync and select the same files within 48 hours. Safari needs you to select them again, but CrossSync skips completed chunks. Uploads use 16 MB chunks with up to four concurrent requests.
+- **Avoid duplicate copies.** CrossSync compares file contents against unchanged files it previously received, even if the filename has changed. It does not scan unrelated files already in your folder.
+- **Keep photos in order.** When capture metadata is available, CrossSync uses it to set the saved file’s modification time.
+- **Keep Safari in the foreground.** Screen Wake Lock helps during transfers, but locking the phone or switching apps can interrupt them. If originals are in iCloud, iOS may need to download them first. The optional [SwiftUI client](ios/README.md) shows preparation progress.
+
+## Troubleshooting
+
+| Symptom | Try this |
+| --- | --- |
+| The phone cannot open `crosssync.local` | Choose **Use IP address for QR code (改用 IP 地址的二维码)** on the computer and scan again. Check that your network allows devices to communicate with each other. |
+| The QR code points to the wrong network | Restart with `.\run.ps1 -LanHost 192.168.1.20` or `bash run.sh --https --lan-host 192.168.1.20`. Substitute your computer’s LAN address. |
+| Uploads pause near completion | Put the temporary folder (`CROSSSYNC_TEMP_DIR`) and destination on the same drive to avoid copying the entire file between drives. |
+| A new certificate warning appears | Verify the server and certificate before continuing. Regenerating the local CA requires installing and trusting the new certificate on your phone. |
+
+## Storage and privacy
+
+Keep CrossSync on a trusted LAN. Do not expose the server port to the public internet. Keep the QR code, access token, and private keys out of screenshots and bug reports.
+
+| Path | Contents |
+| --- | --- |
+| `data/downloads/` | Files received from the phone |
+| `data/outbox/` | Files shared with the phone |
+| `data/temp/` | Unfinished uploads and session data |
+| `data/.crosssync/` | Preferences, access token, transfer history, and optional SHA-256 records |
+| `certs/` | Local certificates and private keys |
+
+The packaged Windows app stores its data under `%LOCALAPPDATA%\CrossSync`. Source builds use the project directory. **Clear received files (清空已传入文件)** moves only unchanged files tracked as received by CrossSync to the system trash. Manually selecting files for deletion has a wider scope.
+
+## Development
+
+The [FastAPI server](app/main.py) coordinates [uploads](app/transfers.py) and [file management](app/library.py). The [browser client](app/static/js/) and [native iOS client](ios/) share the transfer protocol. Run a single server worker because upload coordination and disk reservations are process-local.
+
+With the virtual environment activated and Node.js 22 available, run the same test suites as [CI](.github/workflows/tests.yml).
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests
+node --test tests/file-list-refresh.test.cjs tests/ui-helpers.test.cjs
+```
+
+For a transfer bug, include the desktop OS, iOS version, client, approximate file size, and steps to reproduce. Use a non-sensitive sample file.
+
+## License
+
+CrossSync is distributed under the [MIT License](LICENSE). [Tabler Icons](https://tabler.io/icons) are covered by their [own MIT license](app/static/icons/tabler/LICENSE).
+
+---
+
+## 中文指南
+
+[English](#crosssync)
+
 CrossSync 是一个局域网文件传输工具，用于在 iPhone（Safari 或原生 App）和 Windows / macOS 电脑之间直接传文件，不经过云端。默认启用固定的访问令牌，局域网里的其他设备无法浏览、上传或删除文件。
 
 原生 iPhone 客户端位于 [`ios/`](ios/README.md)。它会在系统照片选择器关闭后显示 iCloud 原片的准备进度、保持前台常亮，并复用同样的 16 MB / 4 路分片上传。
